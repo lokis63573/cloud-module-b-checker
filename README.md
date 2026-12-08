@@ -1,39 +1,23 @@
 # Проверка модуля Б
 
-Выполняйте команды **в терминале ALT Linux на ВМ проверяемого участника**, например на `k8s-srv1`. Нужны Git, Python 3.9+, команда `ip` из пакета iproute2 и доступ с этой ВМ к API Proxmox.
+В веб-интерфейсе Proxmox выберите **сам узел → Shell**. Выполните обе команды в одной консоли под `root`. Нужны `curl` и Python 3.9+.
 
-## 1. Скачать
-
-```bash
-git clone https://github.com/lokis63573/cloud-module-b-checker.git
-```
-
-Если каталог уже есть, обновите его командой `git -C cloud-module-b-checker pull --ff-only`.
-
-## 2. Запустить
-
-Выполните из того же каталога, где запускали скачивание.
+## 1. Скачать скрипт
 
 ```bash
-bash -c 'read -r -p "Адрес Proxmox (https://имя:8006): " pve && read -r -p "Путь к файлу токена Proxmox: " token && read -r -p "Пул участника: " pool && read -r -p "VNet или bridge:VLAN: " segment && read -r -p "Путь к сертификату CA Proxmox (Enter для системного CA): " ca || exit 1; args=(--local-guest --pve-url "$pve" --token-file "$token" --pool "$pool" --segment "$segment"); if [[ -n "$ca" ]]; then args+=(--ca-file "$ca"); fi; exec python3 ./cloud-module-b-checker/check_module_b.py "${args[@]}" "$@"' _
+curl -fLSs https://raw.githubusercontent.com/lokis63573/cloud-module-b-checker/main/check_module_b.py -o check_module_b.py
 ```
 
-После запуска укажите по очереди:
+Эта же команда скачивает обновления.
 
-1. **Адрес Proxmox** — например, `https://pve.example:8006`.
-2. **Путь к файлу токена Proxmox** — например, `/home/expert/pve-token`. В файле с правами `0600` должна быть строка вида `пользователь@realm!id=секрет`. Используйте токен с правами чтения для пула участника.
-3. **Пул участника** — его точное имя в Proxmox.
-4. **Сегмент сети** — имя VNet или `bridge:VLAN`, например `vmbr0:120`. Укажите сегмент этого участника.
-5. **Путь к сертификату CA Proxmox** — путь к доверенному файлу PEM. Нажмите Enter, если сертификат Proxmox уже доверен системе.
+## 2. Запустить проверку
 
-Скрипт находит текущую ВМ по IP и MAC в Proxmox, проверяет её локально и выводит баллы и команды для ручной проверки.
+```bash
+read -r -p "Пул участника в Proxmox: " pool && read -r -p "VNet или bridge:VLAN участника: " segment && python3 ./check_module_b.py --pve-local --pool "$pool" --segment "$segment"
+```
 
-### Проверить остальные ВМ и сервисы
+Укажите точное имя пула участника и имя его VNet или пару `bridge:VLAN`. Например, `team07` и `vmbr0:120`. Если пулов нет, вместо `--pool "$pool"` можно указать `--vmids` и VMID проверяемого участника.
 
-Добавьте нужные параметры **после `_`** в конце команды запуска:
+Скрипт читает инвентарь через `pvesh get` в Shell Proxmox. Адрес сервера, токен, сертификат и SSH для этого запуска не нужны. В отчёте будут баллы и команды для ручной проверки пунктов, которым нужны данные внутри гостевых ВМ или Kubernetes.
 
-- Остальные ВМ — `--ssh-user`, `--ssh-key` и `--known-hosts`. В `known_hosts` ключи записываются с именами `vmid-N`, где `N` — номер ВМ в Proxmox.
-- Kubernetes и HAProxy — `--vip`, `--kubeconfig` и `--stats`.
-- Плейбуки и журналы Ansible — `--ansible-evidence`.
-
-Для автоматического чтения YAML нужен PyYAML. Для TOML нужен Python 3.11+ или пакет tomli. Справка по всем параметрам доступна через `python3 ./cloud-module-b-checker/check_module_b.py --help`.
+Для дополнительных автоматических проверок внутри ВМ есть параметры `--ssh-user`, `--ssh-key` и `--known-hosts`. Параметры Kubernetes, HAProxy, Ansible и режим проверки из гостевой ALT Linux описаны в `python3 ./check_module_b.py --help`.
