@@ -1462,16 +1462,20 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
     passed_c = sum(1 for r in crit if r.status == "PASS")
     skipped_c = sum(1 for r in crit if r.status == "SKIP")
 
-    extra = [r for r in results if r.category == "EXTRA"]
-    passed_e = sum(1 for r in extra if r.status == "PASS")
-    failed_e = sum(1 for r in extra if r.status == "FAIL")
-
-    print("\n" + "=" * 84)
-    print(f"ИТОГО ПО КРИТЕРИЯМ: {earned:.2f} / {max_pts:.2f} баллов (пройдено {passed_c}/{len(crit)}, пропущено: {skipped_c})")
-    print(f"ДОП. АУДИТ ПО КЗ:   PASS={passed_e}, FAIL={failed_e}, всего={len(extra)}")
-    if skipped_c:
-        print("Подсказка: для проверки идемпотентности (1.00 балл) запустите с --check-idempotency")
-    print("=" * 84 + "\n")
+    summary = (
+        "ИТОГО ПО КРИТЕРИЯМ",
+        f"{earned:.2f} / {max_pts:.2f} БАЛЛОВ",
+        f"Пройдено {passed_c}/{len(crit)} · Пропущено {skipped_c}",
+    )
+    width = max(map(len, summary)) + 4
+    colored = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    print("\n┌" + "─" * width + "┐")
+    for line in summary:
+        centered = line.center(width)
+        if colored:
+            centered = f"\033[1;32m{centered}\033[0m"
+        print(f"│{centered}│")
+    print("└" + "─" * width + "┘")
     return earned, max_pts
 
 
