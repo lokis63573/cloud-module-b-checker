@@ -1436,13 +1436,12 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
             color = {"PASS": "32", "FAIL": "31"}.get(r.status)
             if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
                 status = f"\033[{color}m{status}\033[0m"
-            points = "" if r.status == "SKIP" else f" ({r.score:.2f}/{r.max_score:.2f} б.)"
+            points = "" if r.status == "SKIP" and r.max_score == 0 else f" ({r.score:.2f}/{r.max_score:.2f} б.)"
             print(f"  {status}{points} {r.title}\n         -> {r.detail}")
 
     crit = [r for r in results if r.category == "CRITERIA"]
     earned = sum(r.score for r in crit)
-    evaluated = [r for r in crit if r.status != "SKIP"]
-    max_pts = sum(r.max_score for r in evaluated)
+    max_pts = sum(r.max_score for r in crit)
     passed_c = sum(1 for r in crit if r.status == "PASS")
     skipped_c = sum(1 for r in crit if r.status == "SKIP")
 
@@ -1451,7 +1450,7 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
     failed_e = sum(1 for r in extra if r.status == "FAIL")
 
     print("\n" + "=" * 84)
-    print(f"ИТОГО ПО ПРОВЕРЕННЫМ КРИТЕРИЯМ: {earned:.2f} / {max_pts:.2f} баллов (пройдено {passed_c}/{len(evaluated)}, SKIP вне оценки: {skipped_c})")
+    print(f"ИТОГО ПО КРИТЕРИЯМ: {earned:.2f} / {max_pts:.2f} баллов (пройдено {passed_c}/{len(crit)}, пропущено: {skipped_c})")
     print(f"ДОП. АУДИТ ПО КЗ:   PASS={passed_e}, FAIL={failed_e}, всего={len(extra)}")
     if skipped_c:
         print("Подсказка: для проверки идемпотентности (1.00 балл) запустите с --check-idempotency")
