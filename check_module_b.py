@@ -51,7 +51,8 @@ ANSIBLE_FILES = (
     "init-cluster.log", "prepare-nodes-repeat.log",
 )
 USAGE_NOTES = """Полная проверка
-  В Shell узла Proxmox используйте --pve-local. Инвентарь читается через pvesh.
+  В Shell узла Proxmox запустите скрипт без параметров для автоматического
+  выбора ВМ и сегмента. Для ручного выбора используйте --pve-local.
   Внутри проверяемой ВМ используйте --local-guest. Текущая ВМ определяется
   по совпадению IP и MAC с инвентарём Proxmox и проверяется без SSH.
   Для остальных ВМ используйте --ssh-user, --ssh-key и --known-hosts.
@@ -696,20 +697,27 @@ def hardware(config):
             "disks": disks, "disk_bytes": size}
 
 
-def vm_network(config, vmid, interfaces, args, bindings):
-    allowed_nics, live, fallback, hints = [], set(), set(), set()
-    observed_macs = set()
+def vm_nics(config):
     for key, spec in sorted(config.items()):
         if not re.fullmatch(r"net\d+", key):
             continue
         fields = prop_string(spec)
         if not fields.get("bridge") or fields.get("trunks") or fields.get("link_down") == "1":
             continue
-        segment = fields["bridge"] + (":" + fields["tag"] if fields.get("tag") else "")
-        if segment not in args.segment:
+        try:
+            segment = segment_name(fields["bridge"] + (":" + fields["tag"] if fields.get("tag") else ""))
+        except ValueError:
             continue
         mac = next((value.lower() for value in fields.values() if MAC.fullmatch(value)), None)
-        if mac is None:
+        if mac is not None:
+            yield key, segment, mac
+
+
+def vm_network(config, vmid, interfaces, args, bindings):
+    allowed_nics, live, fallback, hints = [], set(), set(), set()
+    observed_macs = set()
+    for key, segment, mac in vm_nics(config):
+        if segment not in args.segment:
             continue
         allowed_nics.append({"nic": key, "segment": segment, "mac": mac})
         for iface in interfaces:
@@ -798,6 +806,33 @@ def read_vm(pve, row, args, bindings):
             vm["guest_hostname"] = hostname["result"].get("host-name")
     vm.update(vm_network(config, vmid, interfaces, args, bindings))
     return vm
+
+
+def discover_scope(pve, args):
+    candidates = {}
+    for row in objects(pve.get("/cluster/resources", type="vm")):
+        name, node, vmid = row.get("name"), row.get("node"), row.get("vmid")
+        if (row.get("type") != "qemu" or name not in NAMES or not isinstance(node, str)
+                or not IDENTIFIER.fullmatch(node) or not str(vmid).isdigit() or int(vmid) < 100
+                or str(row.get("template", 0)) == "1"):
+            continue
+        config = pve.get(f"/nodes/{node}/qemu/{int(vmid)}/config", current=1)
+        if not isinstance(config, dict) or config.get("name") != name:
+            raise ValueError(f"Имя ВМ {vmid} изменилось во время обнаружения. Повторите запуск.")
+        if str(config.get("template", 0)) == "1":
+            continue
+        if name in candidates:
+            raise ValueError(f"Найдено несколько ВМ с именем {name}. Укажите одного участника вручную.")
+        candidates[name] = (int(vmid), row.get("pool") or "", {segment for _, segment, _ in vm_nics(config)})
+    if not candidates:
+        raise ValueError("Не найдены ВМ модуля Б с именами k8s-srv1–k8s-srv5.")
+    if len({pool for _, pool, _ in candidates.values()}) != 1:
+        raise ValueError("Найденные ВМ входят в разные пулы. Укажите одного участника вручную.")
+    segments = set.intersection(*(networks for _, _, networks in candidates.values()))
+    if len(segments) != 1:
+        raise ValueError("Не удалось однозначно определить общий сетевой сегмент ВМ. Укажите сегмент вручную.")
+    args.vmids = sorted(vmid for vmid, _, _ in candidates.values())
+    args.segment = sorted(segments)
 
 
 def inventory(pve, args, bindings):
@@ -2082,15 +2117,17 @@ def display(report):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, epilog=USAGE_NOTES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    source = parser.add_mutually_exclusive_group(required=True)
+    automatic = len(sys.argv) == 1
+    source = parser.add_mutually_exclusive_group(required=not automatic)
     source.add_argument("--pve-local", action="store_true", help="читать инвентарь через pvesh на узле Proxmox")
     source.add_argument("--pve-url", help="например https://pve.example:8006")
     parser.add_argument("--token-file", type=Path, help="файл API-токена PVE с правами 0600")
     parser.add_argument("--ca-file", type=Path, help="доверенный CA Proxmox в PEM")
-    scope = parser.add_mutually_exclusive_group(required=True)
+    scope = parser.add_mutually_exclusive_group(required=not automatic)
     scope.add_argument("--pool", help="пул одного участника")
     scope.add_argument("--vmids", nargs="+", type=int, help="список VMID одного участника от организатора")
-    parser.add_argument("--segment", action="append", required=True, help="VNet или bridge:VLAN. Можно повторять.")
+    parser.add_argument("--segment", action="append", default=[], required=not automatic,
+                        help="VNet или bridge:VLAN. Можно повторять.")
     parser.add_argument("--cidr", action="append", type=IPv4Network, default=[], help="фактическая IPv4-подсеть. Можно повторять.")
     parser.add_argument("--bindings", type=Path, help="доверенные привязки DHCP или консоли в JSON")
     parser.add_argument("--lease-file", action="append", default=[], metavar="СЕГМЕНТ=ФАЙЛ",
@@ -2110,6 +2147,8 @@ def parse_args():
     parser.add_argument("--review", action="store_true", help="попросить у эксперта балл по оставшимся пунктам")
     parser.add_argument("--json", action="store_true", help="вывести полный отчёт в JSON")
     args = parser.parse_args()
+    args.automatic = automatic
+    args.pve_local = args.pve_local or automatic
     if args.pve_local and (args.token_file or args.ca_file or args.local_guest):
         parser.error("--pve-local запускается на узле Proxmox без --token-file, --ca-file и --local-guest.")
     if args.pve_url and not args.token_file:
@@ -2155,10 +2194,12 @@ def parse_args():
 def main():
     args = parse_args()
     try:
+        pve = LocalPVE() if args.pve_local else PVE(args.pve_url, args.token_file, args.ca_file)
+        if args.automatic:
+            discover_scope(pve, args)
         scope = args.pool or ("VMID " + ", ".join(map(str, sorted(args.vmids))))
         decisions = load_decisions(args.decisions, scope)
         ansible = load_ansible_evidence(args.ansible_evidence, scope)
-        pve = LocalPVE() if args.pve_local else PVE(args.pve_url, args.token_file, args.ca_file)
         bindings = read_bindings(args.bindings) + read_leases(args.lease_file, args.cidr)
         vms, issues = inventory(pve, args, bindings)
         notes = []
