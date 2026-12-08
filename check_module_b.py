@@ -139,6 +139,7 @@ class Runner:
         cmd: list[str] | str,
         timeout: int = 30,
         cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         shell = isinstance(cmd, str)
         return subprocess.run(
@@ -148,6 +149,7 @@ class Runner:
             capture_output=True,
             timeout=timeout,
             cwd=str(cwd) if cwd else None,
+            env=env,
         )
 
     def _build_ssh_base(self, target: str, user_override: str | None = None) -> list[str]:
@@ -367,6 +369,8 @@ def extract_kubeadm_field(cfg_text: str, key: str) -> str | None:
 def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
     ansible_dir = Path(args.ansible_dir).expanduser().resolve()
 
+    ansible_env = dict(os.environ, LC_ALL="C.UTF-8", LANG="C.UTF-8", PYTHONUTF8="1")
+
     def ansible_command(name):
         bundled = ansible_dir / "venv" / "bin" / name
         if bundled.is_file() and os.access(bundled, os.X_OK):
@@ -580,7 +584,7 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
     def e1_ansible_workspace() -> tuple[str, str]:
         if not ansible_dir.is_dir():
             return "FAIL", f"каталог {ansible_dir} не найден (Задание 1.g)"
-        r_ver = runner.local([ansible_command("ansible"), "--version"], cwd=ansible_dir)
+        r_ver = runner.local([ansible_command("ansible"), "--version"], cwd=ansible_dir, env=ansible_env)
         if r_ver.returncode != 0:
             return "FAIL", "утилита ansible не установлена на рабочем месте"
         missing_pb = [
@@ -703,7 +707,7 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
             if (ansible_dir / inv_name).exists():
                 cmd.extend(["-i", str(ansible_dir / inv_name)])
                 break
-        r = runner.local(cmd, timeout=180, cwd=ansible_dir)
+        r = runner.local(cmd, timeout=180, cwd=ansible_dir, env=ansible_env)
         recap_lines = [
             ln.strip() for ln in r.stdout.splitlines()
             if re.search(r"changed=\d+.*failed=\d+", ln)
@@ -711,6 +715,9 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
         if r.returncode != 0 or not recap_lines:
             err_tail = (r.stderr or r.stdout)[-400:].strip()
             return "FAIL", f"ошибка запуска (rc={r.returncode}): {err_tail}"
+        recap_hosts = [line.partition(":")[0].strip() for line in recap_lines]
+        if sorted(recap_hosts) != sorted(ALL_NODES):
+            return "WARN", f"PLAY RECAP должен содержать по одной строке для каждой из пяти ВМ. Получено: {recap_hosts}"
         non_idem = []
         for ln in recap_lines:
             mc = re.search(r"changed=(\d+)", ln)
@@ -869,10 +876,11 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 continue
             r = runner.ssh(
                 n,
-                "command -v keepalived >/dev/null && command -v haproxy >/dev/null && "
-                "systemctl is-active keepalived && systemctl is-active haproxy",
+                "rpm -q keepalived haproxy; packages=$?; "
+                "systemctl is-active keepalived haproxy; services=$?; "
+                "test \"$packages\" -eq 0 && test \"$services\" -eq 0",
             )
-            if r.returncode != 0 or r.stdout.strip().splitlines() != ["active", "active"]:
+            if r.returncode != 0 or r.stdout.strip().splitlines()[-2:] != ["active", "active"]:
                 bad.append(f"{n}: {r.stdout.strip() or r.stderr.strip()}")
         if bad:
             return "FAIL", "; ".join(bad)
@@ -1142,22 +1150,46 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
     add_check("CRITERIA", sec8, "DaemonSet NodeLocalDNS запущен на всех 5 узлах", 1.00, c8_nodelocaldns_ds)
 
     def e8_dns_resolving() -> tuple[str, str]:
-        bad = []
+        probe = r"""
+import os
+import socket
+import struct
+import sys
+
+name = "kubernetes.default.svc.cluster.local"
+question = b"".join(bytes([len(label)]) + label.encode("ascii") for label in name.split("."))
+question += b"\x00" + struct.pack("!HH", 1, 1)
+identifier = os.urandom(2)
+request = identifier + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + question
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
+        conn.settimeout(3)
+        conn.connect((sys.argv[1], 53))
+        conn.send(request)
+        reply = conn.recv(4096)
+except OSError as exc:
+    sys.exit(str(exc))
+if len(reply) < 12 or reply[:2] != identifier:
+    sys.exit("некорректный DNS-ответ")
+flags, questions, answers = struct.unpack_from("!3H", reply, 2)
+if flags & 0x820f != 0x8000 or questions != 1 or reply[12:12 + len(question)] != question or not answers:
+    sys.exit(f"DNS не вернул ответ на {name}: flags={flags:#x}, answers={answers}")
+print(name)
+"""
+        bad, unavailable = [], []
         for n in ALL_NODES:
             if not ssh_ok[n]:
+                unavailable.append(f"{n}: SSH недоступен")
                 continue
-            r = runner.ssh(
-                n,
-                f"ss -tulnp | grep -q '{EXPECTED_NODELOCALDNS_IP}:53' && "
-                f"(dig +short +time=2 +tries=1 kubernetes.default.svc.cluster.local @{EXPECTED_NODELOCALDNS_IP} 2>/dev/null || "
-                f"nslookup -timeout=2 kubernetes.default.svc.cluster.local {EXPECTED_NODELOCALDNS_IP} 2>/dev/null)",
-                sudo=True,
-            )
-            if r.returncode != 0 or not r.stdout.strip():
-                bad.append(n)
-        if bad:
-            return "FAIL", f"DNS {EXPECTED_NODELOCALDNS_IP}:53 не слушает или не резолвит на {bad}"
-        return "PASS", f"адрес {EXPECTED_NODELOCALDNS_IP}:53 слушает и резолвит kubernetes.default.svc.cluster.local на всех узлах"
+            command = f"python3 -c {shlex.quote(probe)} {shlex.quote(EXPECTED_NODELOCALDNS_IP)}"
+            result = runner.ssh(n, command, timeout=8)
+            if result.returncode in (124, 126, 127, 255):
+                unavailable.append(f"{n}: {(result.stderr or result.stdout).strip() or result.returncode}")
+            elif result.returncode != 0 or not result.stdout.strip():
+                bad.append(f"{n}: {(result.stderr or result.stdout).strip() or 'нет ответа'}")
+        if bad or unavailable:
+            return ("FAIL" if bad else "WARN"), "; ".join(bad + unavailable)
+        return "PASS", f"DNS {EXPECTED_NODELOCALDNS_IP}:53 ответил на всех пяти ВМ"
 
     add_check("EXTRA", sec8, f"[Доп.] Локальный кэширующий DNS {EXPECTED_NODELOCALDNS_IP}:53 реально отвечает на узлах", 0.0, e8_dns_resolving)
 
@@ -1327,7 +1359,7 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
             if not p.is_file():
                 continue
             checked += 1
-            r = runner.local([ansible_command("ansible-playbook"), "--syntax-check", *inv_flag, str(p)], timeout=20, cwd=ansible_dir)
+            r = runner.local([ansible_command("ansible-playbook"), "--syntax-check", *inv_flag, str(p)], timeout=20, cwd=ansible_dir, env=ansible_env)
             if r.returncode != 0:
                 bad.append(f"{pb}: {(r.stderr or r.stdout).strip().splitlines()[-1]}")
         if bad:
