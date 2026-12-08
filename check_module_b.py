@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Проверка 30 критериев модуля Б в Proxmox. Базовый запуск читает только API Proxmox."""
+"""Проверка 30 критериев модуля Б в Proxmox. Базовый запуск читает инвентарь Proxmox."""
 
 import argparse
 from collections import Counter
@@ -21,7 +21,7 @@ import sys
 import textwrap
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 try:
@@ -51,6 +51,7 @@ ANSIBLE_FILES = (
     "init-cluster.log", "prepare-nodes-repeat.log",
 )
 USAGE_NOTES = """Полная проверка
+  В Shell узла Proxmox используйте --pve-local. Инвентарь читается через pvesh.
   Внутри проверяемой ВМ используйте --local-guest. Текущая ВМ определяется
   по совпадению IP и MAC с инвентарём Proxmox и проверяется без SSH.
   Для остальных ВМ используйте --ssh-user, --ssh-key и --known-hosts.
@@ -526,6 +527,32 @@ class PVE:
             raise APIError(f"{path}: неожиданный формат ответа API") from None
 
 
+class LocalPVE:
+    def __init__(self):
+        if os.geteuid() != 0:
+            raise ValueError("--pve-local требует запуска от root в Shell узла Proxmox.")
+        self.command = Path("/usr/bin/pvesh")
+        if not self.command.is_file():
+            raise ValueError("Команда /usr/bin/pvesh отсутствует. Откройте Shell узла Proxmox.")
+
+    def get(self, path, **params):
+        command = [str(self.command), "get", unquote(path), "--output-format", "json"]
+        for key, value in params.items():
+            command.extend((f"--{key}", str(value)))
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                    encoding="utf-8", timeout=20)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise APIError(f"{path}: не удалось выполнить pvesh get ({type(exc).__name__})") from None
+        if result.returncode:
+            detail = (result.stderr.strip().splitlines() or ["ошибка чтения"])[0][:300]
+            raise APIError(f"{path}: pvesh get: {detail}")
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            raise APIError(f"{path}: pvesh вернул некорректный JSON") from None
+
+
 def objects(value):
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
@@ -538,7 +565,7 @@ def pool_members(pve, pool):
     try:
         rows = pve.get("/pools", poolid=pool)
     except APIError as exc:
-        if exc.status not in (400, 404, 501):
+        if exc.status not in (None, 400, 404, 501):
             raise
         rows = []
     for row in objects(rows):
@@ -2055,8 +2082,10 @@ def display(report):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, epilog=USAGE_NOTES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--pve-url", required=True, help="например https://pve.example:8006")
-    parser.add_argument("--token-file", required=True, type=Path, help="файл API-токена PVE с правами 0600")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--pve-local", action="store_true", help="читать инвентарь через pvesh на узле Proxmox")
+    source.add_argument("--pve-url", help="например https://pve.example:8006")
+    parser.add_argument("--token-file", type=Path, help="файл API-токена PVE с правами 0600")
     parser.add_argument("--ca-file", type=Path, help="доверенный CA Proxmox в PEM")
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--pool", help="пул одного участника")
@@ -2081,6 +2110,10 @@ def parse_args():
     parser.add_argument("--review", action="store_true", help="попросить у эксперта балл по оставшимся пунктам")
     parser.add_argument("--json", action="store_true", help="вывести полный отчёт в JSON")
     args = parser.parse_args()
+    if args.pve_local and (args.token_file or args.ca_file or args.local_guest):
+        parser.error("--pve-local запускается на узле Proxmox без --token-file, --ca-file и --local-guest.")
+    if args.pve_url and not args.token_file:
+        parser.error("--pve-url требует --token-file.")
     try:
         args.segment = [segment_name(item) for item in args.segment]
         lease_specs = []
@@ -2125,10 +2158,12 @@ def main():
         scope = args.pool or ("VMID " + ", ".join(map(str, sorted(args.vmids))))
         decisions = load_decisions(args.decisions, scope)
         ansible = load_ansible_evidence(args.ansible_evidence, scope)
-        pve = PVE(args.pve_url, args.token_file, args.ca_file)
+        pve = LocalPVE() if args.pve_local else PVE(args.pve_url, args.token_file, args.ca_file)
         bindings = read_bindings(args.bindings) + read_leases(args.lease_file, args.cidr)
         vms, issues = inventory(pve, args, bindings)
         notes = []
+        if args.pve_local and not args.ssh_user:
+            notes.append("Инвентарь читается локально. Пункты, которым нужны данные из ВМ, отмечены для ручной проверки.")
         guests, stats, k8s, owner = {}, {}, {}, None
         safe_targets = len(vms) == 5 and all(vm.get("selected") and vm["status"] == "running"
                                             for vm in vms.values())
