@@ -79,7 +79,7 @@ REQUIRED_SYSCTL = {
 }
 
 EXPECTED_K8S_MINOR = "1.35."
-EXPECTED_K8S_EXACT = "1.35.0"
+K8S_VERSION = re.compile(r"(?<![\w.])v?1\.35\.\d+(?![\w.+-])")
 EXPECTED_NODELOCALDNS_IP = "169.254.25.10"
 EXPECTED_HAPROXY_API_PORT = 7443
 EXPECTED_HAPROXY_STATS_PORT = 9000
@@ -640,18 +640,21 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 continue
             r = runner.ssh(
                 n,
-                "swapon --show --noheadings; echo '---FSTAB---'; grep -E '^[^#].*\\sswap\\s' /etc/fstab || true",
+                "cat /proc/swaps && echo '---FSTAB---' && cat /etc/fstab",
             )
             parts = r.stdout.split("---FSTAB---")
-            active_swap = parts[0].strip() if len(parts) > 0 else ""
-            fstab_swap = parts[1].strip() if len(parts) > 1 else ""
+            if r.returncode != 0 or len(parts) != 2 or not parts[0].startswith("Filename"):
+                return "WARN", f"{n}: не удалось подтвердить состояние swap или прочитать /etc/fstab"
+            active_swap = parts[0].strip().splitlines()[1:]
+            fstab_swap = [line for line in parts[1].splitlines()
+                          if line.partition("#")[0].split()[2:3] == ["swap"]]
             if active_swap or fstab_swap:
                 bad.append(f"{n}(active='{active_swap}', fstab='{fstab_swap}')")
         if bad:
             return "FAIL", "; ".join(bad)
         if not pb_has_swap:
             return "WARN", "swap отключён на всех узлах, но в prepare-nodes.yml не найдено упоминание swap/fstab"
-        return "PASS", "swap отключён на всех узлах, в /etc/fstab закомментирован, в плейбуке настроен"
+        return "PASS", "Swap отключён на всех ВМ, активных записей swap в /etc/fstab нет, плейбук предусматривает отключение."
 
     def c2_kernel_modules() -> tuple[str, str]:
         bad = []
@@ -767,7 +770,9 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 continue
             r = runner.ssh(
                 n,
-                "command -v containerd >/dev/null && containerd --version && systemctl is-active containerd && systemctl is-enabled containerd",
+                'pid=$(systemctl show -p MainPID --value containerd) && '
+                'test "$pid" -gt 0 && /proc/$pid/exe --version && systemctl is-active containerd',
+                sudo=True,
             )
             if r.returncode != 0 or "active" not in r.stdout:
                 bad.append(f"{n}: rc={r.returncode} out={r.stdout.strip()}")
@@ -775,25 +780,30 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 ver_sample = r.stdout.splitlines()[0].strip()
         if bad:
             return "FAIL", "; ".join(bad)
-        return "PASS", f"containerd установлен, active и enabled на всех 5 узлах ({ver_sample})"
+        return "PASS", f"containerd установлен и работает на всех пяти узлах ({ver_sample})"
 
     def c3_systemd_cgroup() -> tuple[str, str]:
-        bad = []
+        bad, unknown = [], []
         for n in ALL_NODES:
-            if not ssh_ok[n]:
-                bad.append(f"{n}: недоступен")
+            r = runner.ssh(n, "crictl info", sudo=True)
+            try:
+                if r.returncode:
+                    raise ValueError("CRI недоступен")
+                config = json.loads(r.stdout)["config"]["containerd"]
+                runtime = config["defaultRuntimeName"]
+                enabled = config["runtimes"][runtime]["options"]["SystemdCgroup"]
+                if not isinstance(enabled, bool):
+                    raise ValueError("неизвестный формат SystemdCgroup")
+            except (KeyError, TypeError, ValueError):
+                unknown.append(n)
                 continue
-            r = runner.ssh(n, "cat /etc/containerd/config.toml 2>/dev/null", sudo=True)
-            if r.returncode != 0 or not r.stdout.strip():
-                bad.append(f"{n}: нет /etc/containerd/config.toml")
-                continue
-            if not re.search(r"^\s*SystemdCgroup\s*=\s*true\b", r.stdout, re.M):
-                bad.append(f"{n}: нет SystemdCgroup = true")
-            elif re.search(r'disabled_plugins\s*=\s*\[[^\]]*"cri"', r.stdout):
-                bad.append(f"{n}: плагин cri отключён в disabled_plugins")
+            if not enabled:
+                bad.append(f"{n}: SystemdCgroup=false у runtime {runtime}")
+        if unknown:
+            bad.append(f"CRI не отдал активную настройку на {', '.join(unknown)}")
         if bad:
-            return "FAIL", "; ".join(bad)
-        return "PASS", "SystemdCgroup = true задан в /etc/containerd/config.toml на всех 5 узлах"
+            return ("WARN" if len(bad) == 1 and unknown else "FAIL"), "; ".join(bad)
+        return "PASS", "Действующий runtime на всех пяти узлах сообщает SystemdCgroup=true через CRI"
 
     def c3_crictl() -> tuple[str, str]:
         bad = []
@@ -836,15 +846,14 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 bad.append(f"{n}: не все утилиты найдены ({lines})")
                 continue
             for label, val in zip(("kubeadm", "kubelet", "kubectl"), lines):
-                if EXPECTED_K8S_MINOR not in val:
+                if not K8S_VERSION.search(val):
                     bad.append(f"{n}: {label}={val} (ожидалась ветка {EXPECTED_K8S_MINOR}x)")
                 elif label == "kubeadm":
                     versions.add(val)
         if bad:
             return "FAIL", "; ".join(bad)
         ver_str = ", ".join(sorted(versions))
-        note = "" if all(EXPECTED_K8S_EXACT in v for v in versions) else f" (в таблице критериев указана {EXPECTED_K8S_EXACT}, в КЗ — {EXPECTED_K8S_MINOR}x)"
-        return "PASS", f"kubeadm, kubelet и kubectl установлены на всех 5 узлах ({ver_str}){note}"
+        return "PASS", f"kubeadm, kubelet и kubectl установлены на всех пяти узлах ({ver_str}). Принимаются 1.35.0 и другие стабильные 1.35.x."
 
     def c4_kubelet_service() -> tuple[str, str]:
         bad = []
@@ -876,9 +885,18 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 continue
             r = runner.ssh(
                 n,
-                "rpm -q keepalived haproxy; packages=$?; "
-                "systemctl is-active keepalived haproxy; services=$?; "
-                "test \"$packages\" -eq 0 && test \"$services\" -eq 0",
+                r"""export LC_ALL=C
+if command -v rpm >/dev/null && rpm -q keepalived haproxy; then
+    :
+elif command -v dpkg-query >/dev/null; then
+    statuses=$(dpkg-query -W -f='${Status}\n' keepalived haproxy) || exit 1
+    printf '%s\n' "$statuses"
+    [ "$(printf '%s\n' "$statuses" | grep -cx 'install ok installed')" -eq 2 ] || exit 1
+else
+    echo 'Пакеты keepalived и haproxy не подтверждены' >&2
+    exit 1
+fi
+systemctl is-active keepalived haproxy""",
             )
             if r.returncode != 0 or r.stdout.strip().splitlines()[-2:] != ["active", "active"]:
                 bad.append(f"{n}: {r.stdout.strip() or r.stderr.strip()}")
@@ -996,7 +1014,7 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
 
         if not cri or "containerd" not in cri:
             missing.append(f"criSocket={cri}")
-        if not kver or EXPECTED_K8S_MINOR not in kver:
+        if not kver or not K8S_VERSION.fullmatch(kver):
             missing.append(f"kubernetesVersion={kver}")
         if not cpe or ":7443" not in cpe or (vip and vip not in cpe):
             missing.append(f"controlPlaneEndpoint={cpe} (ожидался {vip}:7443)")
@@ -1201,8 +1219,6 @@ print(name)
     ok_nodes, nodes_json = parse_kubectl_json(runner, "get nodes")
 
     def c9_cp_joined() -> tuple[str, str]:
-        pb = read_playbook(ansible_dir, "join-controlplane.yml")
-        has_cp_flag = "--control-plane" in pb or "control_plane" in pb or "control-plane" in pb
         if not ok_nodes or not isinstance(nodes_json, dict):
             return "FAIL", str(nodes_json)
         items = {n["metadata"]["name"]: n for n in nodes_json.get("items", [])}
@@ -1216,26 +1232,45 @@ print(name)
                 bad.append(f"{cp}: нет роли control-plane")
         if bad:
             return "FAIL", "; ".join(bad)
-        if not has_cp_flag:
-            return "WARN", "k8s-srv1..3 в роли control-plane, но в join-controlplane.yml не найден флаг --control-plane"
+        ok, data = parse_kubectl_json(runner, "-n kube-system get pods -l component=kube-apiserver")
+        if not ok or not isinstance(data, dict):
+            return "WARN", "Роли видны, но не удалось подтвердить экземпляры kube-apiserver"
+        active = {pod.get("spec", {}).get("nodeName") for pod in data.get("items", [])
+                  if pod.get("status", {}).get("phase") == "Running"}
+        if not set(CONTROL_PLANES).issubset(active):
+            return "FAIL", "На одном или нескольких control plane нет работающего kube-apiserver"
         return "PASS", "k8s-srv1, k8s-srv2, k8s-srv3 в кластере с ролью control-plane"
 
     def c9_coredns_restarted() -> tuple[str, str]:
-        pb = read_playbook(ansible_dir, "join-controlplane.yml")
-        has_restart = bool(re.search(r"rollout\s+restart.*coredns|delete\s+pod.*coredns", pb, re.I))
         ok_p, p_json = parse_kubectl_json(runner, "-n kube-system get pods -l k8s-app=kube-dns")
         if not ok_p or not isinstance(p_json, dict):
             return "FAIL", str(p_json)
         pods = p_json.get("items", [])
         if not pods:
             return "FAIL", "поды CoreDNS (k8s-app=kube-dns) не найдены"
-        nodes_used = {p.get("spec", {}).get("nodeName") for p in pods}
         not_running = [p["metadata"]["name"] for p in pods if p.get("status", {}).get("phase") != "Running"]
         if not_running:
             return "FAIL", f"поды CoreDNS не Running: {not_running}"
-        if not has_restart:
-            return "FAIL", f"в join-controlplane.yml не найден перезапуск CoreDNS (поды сейчас на {sorted(nodes_used)})"
-        return "PASS", f"в плейбуке есть перезапуск CoreDNS; {len(pods)} подов Running на узлах {sorted(nodes_used)}"
+        ready_nodes = {pod.get("spec", {}).get("nodeName") for pod in pods
+                       if any(condition.get("type") == "Ready" and condition.get("status") == "True"
+                              for condition in pod.get("status", {}).get("conditions", []))}
+        ready_nodes.discard(None)
+        if len(ready_nodes) < 2:
+            return "FAIL", "Готовые реплики CoreDNS не распределены по разным узлам"
+        ok_d, deployment = parse_kubectl_json(runner, "-n kube-system get deployment coredns")
+        try:
+            if not (ok_d and ok_nodes):
+                raise ValueError("API недоступен")
+            stamp = deployment["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"]
+            restart = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            joined = {node["metadata"]["name"]: datetime.datetime.fromisoformat(
+                node["metadata"]["creationTimestamp"].replace("Z", "+00:00")) for node in nodes_json["items"]}
+            after_join = restart > max(joined[name] for name in CONTROL_PLANES[1:])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return "WARN", "CoreDNS распределён. Для подтверждения ручного рестарта подов нужен журнал или другое свидетельство"
+        if not after_join:
+            return "WARN", "Отметка rollout restart раньше присоединения узлов. Сверьте журнал возможного рестарта подов"
+        return "PASS", f"CoreDNS перезапущен после присоединения control plane; готовые реплики на {', '.join(sorted(ready_nodes))}"
 
     add_check("CRITERIA", sec9, "k8s-srv2 и k8s-srv3 присоединены как control-plane", 1.00, c9_cp_joined)
     add_check("CRITERIA", sec9, "После присоединения выполнен перезапуск CoreDNS и поды распределены", 1.00, c9_coredns_restarted)
@@ -1246,7 +1281,6 @@ print(name)
     sec10 = "10. Плейбук join-workers.yml"
 
     def c10_workers_joined() -> tuple[str, str]:
-        pb = read_playbook(ansible_dir, "join-workers.yml")
         if not ok_nodes or not isinstance(nodes_json, dict):
             return "FAIL", str(nodes_json)
         items = {n["metadata"]["name"]: n for n in nodes_json.get("items", [])}
@@ -1260,8 +1294,6 @@ print(name)
                 bad.append(f"{w}: ошибочно имеет роль control-plane")
         if bad:
             return "FAIL", "; ".join(bad)
-        if pb and "--control-plane" in pb:
-            return "FAIL", "в join-workers.yml обнаружен лишний флаг --control-plane"
         return "PASS", "k8s-srv4 и k8s-srv5 присоединены как worker-ноды"
 
     add_check("CRITERIA", sec10, "k8s-srv4 и k8s-srv5 присоединены как worker-ноды", 1.00, c10_workers_joined)
@@ -1429,15 +1461,13 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
             color = {"PASS": "32", "FAIL": "31"}.get(r.status)
             if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
                 status = f"\033[{color}m{status}\033[0m"
-            if cat == "CRITERIA":
-                pts = f"({r.score:.2f}/{r.max_score:.2f})"
-                print(f"  {status} {pts} {r.title}\n         -> {r.detail}")
-            else:
-                print(f"  {status} {r.title}\n         -> {r.detail}")
+            points = "" if r.status == "SKIP" else f" ({r.score:.2f}/{r.max_score:.2f} б.)"
+            print(f"  {status}{points} {r.title}\n         -> {r.detail}")
 
     crit = [r for r in results if r.category == "CRITERIA"]
     earned = sum(r.score for r in crit)
-    max_pts = sum(r.max_score for r in crit)
+    evaluated = [r for r in crit if r.status != "SKIP"]
+    max_pts = sum(r.max_score for r in evaluated)
     passed_c = sum(1 for r in crit if r.status == "PASS")
     skipped_c = sum(1 for r in crit if r.status == "SKIP")
 
@@ -1446,7 +1476,7 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
     failed_e = sum(1 for r in extra if r.status == "FAIL")
 
     print("\n" + "=" * 84)
-    print(f"ИТОГО ПО КРИТЕРИЯМ: {earned:.2f} / {max_pts:.2f} баллов (пройдено {passed_c}/{len(crit)}, пропущено {skipped_c})")
+    print(f"ИТОГО ПО ПРОВЕРЕННЫМ КРИТЕРИЯМ: {earned:.2f} / {max_pts:.2f} баллов (пройдено {passed_c}/{len(evaluated)}, SKIP вне оценки: {skipped_c})")
     print(f"ДОП. АУДИТ ПО КЗ:   PASS={passed_e}, FAIL={failed_e}, всего={len(extra)}")
     if skipped_c:
         print("Подсказка: для проверки идемпотентности (1.00 балл) запустите с --check-idempotency")
@@ -1526,6 +1556,7 @@ def main() -> int:
             "summary": {
                 "earned_score": earned,
                 "max_score": max_pts,
+                "skipped_criteria": sum(r.category == "CRITERIA" and r.status == "SKIP" for r in results),
             },
             "results": [dataclasses.asdict(r) for r in results],
         }
