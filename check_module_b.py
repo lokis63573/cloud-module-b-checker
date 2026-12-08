@@ -1452,7 +1452,7 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
             color = {"PASS": "32", "FAIL": "31"}.get(r.status)
             if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
                 status = f"\033[{color}m{status}\033[0m"
-            points = "" if r.status == "SKIP" and r.max_score == 0 else f" ({r.score:.2f}/{r.max_score:.2f} б.)"
+            points = f" ({r.score:.2f}/{r.max_score:.2f} б.)" if r.max_score else ""
             detail = r.detail.replace("\n", "\n            ")
             print(f"  {status}{points} {r.title}\n         -> {detail}")
 
