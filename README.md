@@ -1,25 +1,4 @@
-# Проверка модуля Б
-
-В Proxmox откройте **узел → Shell**. Выполните по очереди три команды в одной консоли под `root`.
-
-## 1. Скачать
-
 ```bash
-curl -fLSs https://raw.githubusercontent.com/lokis63573/cloud-module-b-checker/main/check_module_b.py -o check_module_b.py
+curl -fsSL https://raw.githubusercontent.com/lokis63573/cloud-module-b-checker/314b8919d76a4bdeea308327e02f370ab8002265/check_module_b.py -o /root/check_module_b.py &&
+python3 /root/check_module_b.py --check-idempotency
 ```
-
-## 2. Разрешить запуск
-
-```bash
-chmod +x check_module_b.py
-```
-
-## 3. Запустить
-
-```bash
-./check_module_b.py
-```
-
-Скрипт находит ВМ с именами `k8s-srv1`–`k8s-srv5` и определяет их общий VNet или VLAN. Пул, IP-адреса и токен вводить не нужно. Если в кластере есть одноимённые ВМ или общий сегмент нельзя определить однозначно, проверка остановится с объяснением.
-
-Инвентарь читается через `pvesh get`. В отчёте будут баллы и команды для пунктов, которым нужна проверка внутри ВМ. Параметры ручного выбора стенда и дополнительных проверок перечислены в `./check_module_b.py --help`.
