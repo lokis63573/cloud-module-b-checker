@@ -51,7 +51,9 @@ ANSIBLE_FILES = (
     "init-cluster.log", "prepare-nodes-repeat.log",
 )
 USAGE_NOTES = """Полная проверка
-  Подключение к ВМ использует --ssh-user, --ssh-key и --known-hosts.
+  Внутри проверяемой ВМ используйте --local-guest. Текущая ВМ определяется
+  по совпадению IP и MAC с инвентарём Proxmox и проверяется без SSH.
+  Для остальных ВМ используйте --ssh-user, --ssh-key и --known-hosts.
   Передайте подтверждённый --vip, добавьте --stats и доверенный --kubeconfig.
   В Kubernetes нужны чтение узлов, подов, DaemonSet, Deployment coredns,
   ConfigMap kube-proxy и объекта Installation Tigera. На машине эксперта
@@ -983,11 +985,34 @@ print(json.dumps(data))
 '''
 
 
-def guest_samples(args, vms):
-    if not args.ssh_user:
-        return {}
-    ssh = shutil.which("ssh")
-    if ssh is None:
+def local_guest_name(vms):
+    try:
+        result = subprocess.run(
+            ["ip", "-j", "-4", "address", "show"],
+            capture_output=True, encoding="utf-8", timeout=5, check=True,
+        )
+        interfaces = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("Не удалось прочитать локальные IP и MAC через ip -j из пакета iproute2.") from exc
+    local_addresses = {
+        (iface.get("address", "").lower(), address.get("local"))
+        for iface in objects(interfaces)
+        for address in objects(iface.get("addr_info"))
+    }
+    matches = [
+        name for name, vm in vms.items()
+        if vm.get("selected") and vm["status"] == "running"
+        and (vm["selected"]["mac"], vm["selected"]["cidr"].split("/")[0]) in local_addresses
+    ]
+    if len(matches) != 1:
+        raise ValueError("Локальная ВМ должна однозначно совпадать по IP и MAC с работающей ВМ выбранного участника. "
+                         "Уточните пул, сегмент и адреса в Proxmox.")
+    return matches[0]
+
+
+def guest_samples(args, vms, local_name=None):
+    ssh = shutil.which("ssh") if args.ssh_user else None
+    if args.ssh_user and ssh is None:
         raise ValueError("Для проверок в ВМ нужен клиент OpenSSH.")
 
     def gather(name, vm):
@@ -1000,24 +1025,27 @@ def guest_samples(args, vms):
             "peers": {peer: item["selected"]["cidr"].split("/")[0]
                       for peer, item in vms.items() if peer != name},
         }
-        command = [
-            ssh, "-F", "/dev/null", "-T",
-            "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "IdentityAgent=none", "-o", "PreferredAuthentications=publickey",
-            "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
-            "-o", f'UserKnownHostsFile="{args.known_hosts}"',
-            "-o", f"HostKeyAlias=vmid-{vm['vmid']}",
-            "-o", "ClearAllForwardings=yes", "-o", "UpdateHostKeys=no",
-            "-i", str(args.ssh_key), "-l", args.ssh_user, "--", ip,
-            "python3 -I -B - " + shlex.quote(json.dumps(options)),
-        ]
+        command = [sys.executable, "-I", "-B", "-", json.dumps(options)]
+        if name != local_name:
+            command = [
+                ssh, "-F", "/dev/null", "-T",
+                "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                "-o", "IdentityAgent=none", "-o", "PreferredAuthentications=publickey",
+                "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", f'UserKnownHostsFile="{args.known_hosts}"',
+                "-o", f"HostKeyAlias=vmid-{vm['vmid']}",
+                "-o", "ClearAllForwardings=yes", "-o", "UpdateHostKeys=no",
+                "-i", str(args.ssh_key), "-l", args.ssh_user, "--", ip,
+                "python3 -I -B - " + shlex.quote(json.dumps(options)),
+            ]
+        transport = "Локальная проверка" if name == local_name else "SSH"
         try:
             result = subprocess.run(command, input=GUEST_PROGRAM, capture_output=True,
                                     encoding="utf-8", errors="replace", timeout=90)
         except (OSError, subprocess.TimeoutExpired):
-            return {"error": "SSH недоступен или превышено время ожидания"}
+            return {"error": f"{transport}: запуск недоступен или превышено время ожидания"}
         if result.returncode != 0 or len(result.stdout) > LIMIT:
-            return {"error": f"Сбой SSH или ответа python3 в госте, код {result.returncode}"}
+            return {"error": f"{transport}: сбой python3 или подключения, код {result.returncode}"}
         try:
             data = json.loads(result.stdout)
         except ValueError:
@@ -1027,7 +1055,8 @@ def guest_samples(args, vms):
         return data
 
     with ThreadPoolExecutor(max_workers=5) as executor:
-        jobs = {name: executor.submit(gather, name, vm) for name, vm in vms.items()}
+        jobs = {name: executor.submit(gather, name, vm)
+                for name, vm in vms.items() if name == local_name or ssh}
         return {name: job.result() for name, job in jobs.items()}
 
 
@@ -2038,6 +2067,8 @@ def parse_args():
     parser.add_argument("--lease-file", action="append", default=[], metavar="СЕГМЕНТ=ФАЙЛ",
                         help="файл IPv4-аренд dnsmasq для сегмента. Требуется --cidr.")
     parser.add_argument("--vip", type=IPv4Address, help="подтверждённый VIP. Исключается из адресов узлов.")
+    parser.add_argument("--local-guest", action="store_true",
+                        help="проверить текущую ВМ локально внутри стенда")
     parser.add_argument("--ssh-user", help="включить проверку по SSH через существующую учётную запись")
     parser.add_argument("--ssh-key", type=Path, help="выделенный SSH-ключ эксперта")
     parser.add_argument("--known-hosts", type=Path, help="доверенные ключи хостов с именами vmid-N")
@@ -2101,11 +2132,18 @@ def main():
         guests, stats, k8s, owner = {}, {}, {}, None
         safe_targets = len(vms) == 5 and all(vm.get("selected") and vm["status"] == "running"
                                             for vm in vms.values())
+        local_name = local_guest_name(vms) if args.local_guest else None
+        if local_name:
+            notes.append(f"Текущая ВМ: {local_name}. Проверка выполняется локально.")
+            if not args.ssh_user:
+                notes.append("Для проверок остальных ВМ добавьте --ssh-user, --ssh-key и --known-hosts.")
         if not safe_targets:
+            if local_name:
+                guests = guest_samples(args, {local_name: vms[local_name]}, local_name)
             if args.ssh_user or args.stats or args.kubeconfig:
                 notes.append("Сетевые проверки пропущены: требуется пять работающих ВМ с однозначными адресами.")
         else:
-            guests = guest_samples(args, vms)
+            guests = guest_samples(args, vms, local_name)
             owner = vip_owner(args.vip, vms) if args.vip else None
             if (args.stats or args.kubeconfig) and owner is None:
                 notes.append("Проверки VIP пропущены: QGA не подтвердил VIP на одном из трёх control plane.")
