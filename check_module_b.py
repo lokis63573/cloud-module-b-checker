@@ -1005,9 +1005,15 @@ systemctl is-active keepalived haproxy""",
             return "FAIL", "VIP не определён"
         r = runner.ssh("k8s-srv1", f"curl -sk -o /dev/null -w '%{{http_code}}' https://{vip}:7443/readyz")
         code = r.stdout.strip()
-        if code in ("200", "401", "403"):
-            return "PASS", f"https://{vip}:7443/readyz отвечает (HTTP {code})"
-        return "FAIL", f"https://{vip}:7443/readyz не отвечает (HTTP {code})"
+        url = f"https://{vip}:7443/readyz"
+        if r.returncode != 0 or code == "000":
+            return "FAIL", f"{url}: не удалось получить HTTP-ответ ({r.stderr.strip() or r.returncode})"
+        if code == "200":
+            return "PASS", f"{url}: API готов (HTTP 200)"
+        reason = {"401": "требуется аутентификация", "403": "доступ запрещён", "500": "ошибка API"}.get(
+            code, "ожидался HTTP 200"
+        )
+        return "FAIL", f"{url}: HTTP {code} — {reason}"
 
     add_check("EXTRA", sec5, "[Доп.] Балансировка kube-apiserver через VIP:7443 отвечает", 0.0, e5_api_via_vip)
 
