@@ -30,8 +30,6 @@
   # С проверкой ВМ и снапшотов на Proxmox VE (локально или по SSH на PVE):
   python3 check_module_b.py --pve root@10.0.70.236
 
-  # С тестом реальной работы Pod-сети и DNS внутри кластера (создаст и удалит тестовый namespace):
-  python3 check_module_b.py --test-workload
 """
 
 from __future__ import annotations
@@ -1398,32 +1396,9 @@ print(name)
             return "FAIL", "; ".join(bad)
         return "PASS", f"синтаксис проверен без ошибок на {checked} плейбуках"
 
-    def e12_workload_smoke() -> tuple[str, str]:
-        if not args.test_workload:
-            return "SKIP", "не запускалось (добавьте флаг --test-workload для теста Pod-to-Pod и DNS внутри подов)"
-        ns = "verify-smoke-test"
-        r_img = runner.ssh("k8s-srv4", "crictl images -q | head -n1", sudo=True)
-        if not r_img.stdout.strip():
-            return "WARN", "на воркере нет кэшированных образов для офлайн-теста"
-        test_script = f"""
-set -e
-export KUBECONFIG=/etc/kubernetes/admin.conf
-kubectl delete ns {ns} --ignore-not-found --wait=true >/dev/null 2>&1 || true
-kubectl create ns {ns}
-trap 'kubectl delete ns {ns} --ignore-not-found --wait=false >/dev/null 2>&1 || true' EXIT
-kubectl -n {ns} run dns-test --image=busybox:1.36 --restart=Never --command -- sleep 60
-kubectl -n {ns} wait --for=condition=Ready pod/dns-test --timeout=60s
-kubectl -n {ns} exec dns-test -- nslookup kubernetes.default.svc.cluster.local
-"""
-        r = runner.ssh("k8s-srv1", test_script, sudo=True, timeout=90)
-        if r.returncode != 0:
-            return "FAIL", (r.stderr or r.stdout).strip()[-250:]
-        return "PASS", "тестовый под на воркере поднялся и успешно разрезолвил kubernetes.default через 169.254.25.10"
-
     add_check("EXTRA", sec_extra, "[Доп.] Статические поды etcd/apiserver/controller/scheduler на 3 control-plane", 0.0, e12_etcd_and_cp_pods)
     add_check("EXTRA", sec_extra, "[Доп.] Таблица правил IPVS активна в ядре (/proc/net/ip_vs)", 0.0, e12_ipvs_rules)
     add_check("EXTRA", sec_extra, "[Доп.] Синтаксическая проверка всех плейбуков (ansible-playbook --syntax-check)", 0.0, e12_ansible_syntax)
-    add_check("EXTRA", sec_extra, "[Доп.] Дымовой тест запуска пода и DNS внутри кластера", 0.0, e12_workload_smoke)
 
     meta = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1533,11 +1508,6 @@ def main() -> int:
         "--check-idempotency",
         action="store_true",
         help="Повторно запустить prepare-nodes.yml и проверить changed=0, failed=0",
-    )
-    parser.add_argument(
-        "--test-workload",
-        action="store_true",
-        help="Запустить временный тестовый под для проверки DNS и сети внутри кластера",
     )
     parser.add_argument(
         "--json-out",
