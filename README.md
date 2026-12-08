@@ -1,6 +1,6 @@
 # Проверка модуля Б
 
-Скопируйте обе строки в терминал ALT Linux на ВМ проверяемого участника, например на `k8s-srv1`. Нужны Git, Python 3.9+, команда `ip` из iproute2, доступ к Proxmox API и авторизация в GitHub для закрытого репозитория. Если репозиторий уже скачан, сначала обновите его командой `git -C cloud-module-b-checker pull --ff-only`.
+Скопируйте обе строки в терминал ALT Linux на ВМ проверяемого участника, например на `k8s-srv1`. Нужны Git, Python 3.9+, команда `ip` из iproute2, доступ к Proxmox API. Если репозиторий уже скачан, сначала обновите его командой `git -C cloud-module-b-checker pull --ff-only`.
 
 ```bash
 git clone https://github.com/lokis63573/cloud-module-b-checker.git
