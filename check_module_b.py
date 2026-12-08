@@ -43,6 +43,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -364,7 +365,16 @@ def extract_kubeadm_field(cfg_text: str, key: str) -> str | None:
 
 
 def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
-    ansible_dir = Path(os.path.expanduser(args.ansible_dir))
+    ansible_dir = Path(args.ansible_dir).expanduser().resolve()
+
+    def ansible_command(name):
+        bundled = ansible_dir / "venv" / "bin" / name
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
+        executable = shutil.which(name)
+        if executable:
+            return executable
+        raise ValueError(f"{name} не найден в {bundled.parent} и PATH")
     targets = resolve_targets(args.hosts, ansible_dir)
 
     pve_target = args.pve
@@ -570,7 +580,7 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
     def e1_ansible_workspace() -> tuple[str, str]:
         if not ansible_dir.is_dir():
             return "FAIL", f"каталог {ansible_dir} не найден (Задание 1.g)"
-        r_ver = runner.local(["ansible", "--version"])
+        r_ver = runner.local([ansible_command("ansible"), "--version"], cwd=ansible_dir)
         if r_ver.returncode != 0:
             return "FAIL", "утилита ansible не установлена на рабочем месте"
         missing_pb = [
@@ -668,8 +678,11 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 if not re.search(rf"^\s*{re.escape(k)}\s*=\s*{re.escape(expected)}\b", r_file.stdout, re.M):
                     bad.append(f"{n}: в файле нет {k}={expected}")
                     continue
-                r_val = runner.ssh(n, f"sysctl -n {k} 2>/dev/null")
-                if r_val.stdout.strip() != expected:
+                kernel_path = "/proc/sys/" + k.replace(".", "/")
+                r_val = runner.ssh(n, f"cat {shlex.quote(kernel_path)}")
+                if r_val.returncode != 0 or not r_val.stdout.strip():
+                    bad.append(f"{n}: не удалось прочитать {kernel_path} (код {r_val.returncode})")
+                elif r_val.stdout.strip() != expected:
                     bad.append(f"{n}: sysctl {k}={r_val.stdout.strip()} != {expected}")
         if bad:
             return "FAIL", "; ".join(bad)
@@ -685,7 +698,7 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
             return "FAIL", "файл prepare-nodes.yml не найден"
         if not args.check_idempotency:
             return "SKIP", "не запускалось (добавьте флаг --check-idempotency для реального повторного прогона)"
-        cmd = ["ansible-playbook", str(pb_path)]
+        cmd = [ansible_command("ansible-playbook"), str(pb_path)]
         for inv_name in ["inventory", "hosts", "hosts.ini", "inventory.ini", "hosts.yml", "inventory.yml"]:
             if (ansible_dir / inv_name).exists():
                 cmd.extend(["-i", str(ansible_dir / inv_name)])
@@ -1314,7 +1327,7 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
             if not p.is_file():
                 continue
             checked += 1
-            r = runner.local(["ansible-playbook", "--syntax-check", *inv_flag, str(p)], timeout=20, cwd=ansible_dir)
+            r = runner.local([ansible_command("ansible-playbook"), "--syntax-check", *inv_flag, str(p)], timeout=20, cwd=ansible_dir)
             if r.returncode != 0:
                 bad.append(f"{pb}: {(r.stderr or r.stdout).strip().splitlines()[-1]}")
         if bad:
@@ -1380,11 +1393,15 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
             if r.section != current_sec:
                 current_sec = r.section
                 print(f"\n[{current_sec}]")
+            status = f"[{r.status:<4}]"
+            color = {"PASS": "32", "FAIL": "31"}.get(r.status)
+            if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
+                status = f"\033[{color}m{status}\033[0m"
             if cat == "CRITERIA":
                 pts = f"({r.score:.2f}/{r.max_score:.2f})"
-                print(f"  [{r.status:<4}] {pts} {r.title}\n         -> {r.detail}")
+                print(f"  {status} {pts} {r.title}\n         -> {r.detail}")
             else:
-                print(f"  [{r.status:<4}] {r.title}\n         -> {r.detail}")
+                print(f"  {status} {r.title}\n         -> {r.detail}")
 
     crit = [r for r in results if r.category == "CRITERIA"]
     earned = sum(r.score for r in crit)
