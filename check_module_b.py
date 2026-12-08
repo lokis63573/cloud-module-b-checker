@@ -701,13 +701,29 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
                 break
         if not pb_path:
             return "FAIL", "файл prepare-nodes.yml не найден"
-        if not args.check_idempotency:
-            return "SKIP", "не запускалось (добавьте флаг --check-idempotency для реального повторного прогона)"
-        cmd = [ansible_command("ansible-playbook"), str(pb_path)]
+        playbook_args = [str(pb_path)]
         for inv_name in ["inventory", "hosts", "hosts.ini", "inventory.ini", "hosts.yml", "inventory.yml"]:
             if (ansible_dir / inv_name).exists():
-                cmd.extend(["-i", str(ansible_dir / inv_name)])
+                playbook_args.extend(["-i", str(ansible_dir / inv_name)])
                 break
+        if not args.check_idempotency:
+            try:
+                executable = ansible_command("ansible-playbook")
+            except ValueError:
+                executable = "ansible-playbook"
+            manual = shlex.join([executable, *playbook_args, "--limit", ",".join(ALL_NODES)])
+            return "SKIP", "\n".join([
+                "Повторный прогон не запрошен. Для автоматической проверки используйте --check-idempotency.",
+                "Для ручной проверки выполните по одной строке:",
+                f"  cd {shlex.quote(str(ansible_dir))}",
+                "  export LC_ALL=C.UTF-8 LANG=C.UTF-8 PYTHONUTF8=1",
+                f"  {manual} --list-hosts",
+                "Убедитесь, что в списке ровно k8s-srv1–k8s-srv5. Затем выполните:",
+                f"  {manual}",
+                "Ожидается: PLAY RECAP содержит пять ВМ, у каждой changed=0, failed=0, unreachable=0.",
+                "Поле skipped в PLAY RECAP может быть больше нуля, если отдельная задача не понадобилась.",
+            ])
+        cmd = [ansible_command("ansible-playbook"), *playbook_args]
         r = runner.local(cmd, timeout=180, cwd=ansible_dir, env=ansible_env)
         recap_lines = [
             ln.strip() for ln in r.stdout.splitlines()
@@ -1437,7 +1453,8 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
             if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
                 status = f"\033[{color}m{status}\033[0m"
             points = "" if r.status == "SKIP" and r.max_score == 0 else f" ({r.score:.2f}/{r.max_score:.2f} б.)"
-            print(f"  {status}{points} {r.title}\n         -> {r.detail}")
+            detail = r.detail.replace("\n", "\n            ")
+            print(f"  {status}{points} {r.title}\n         -> {detail}")
 
     crit = [r for r in results if r.category == "CRITERIA"]
     earned = sum(r.score for r in crit)
