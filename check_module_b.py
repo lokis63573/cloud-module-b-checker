@@ -38,6 +38,7 @@ import argparse
 import dataclasses
 import datetime
 import json
+from ipaddress import IPv4Address, IPv4Network
 import os
 import re
 import shlex
@@ -283,27 +284,52 @@ def resolve_targets(
     return targets
 
 
-def resolve_ip_for_node(runner: Runner, node: str) -> str | None:
-    """Определяет реальный внутренний IP узла (через target, ssh -G или удалённый ip -4)."""
-    t = runner.nodes_target.get(node, node)
-    if re.match(r"^\d+\.\d+\.\d+\.\d+$", t):
-        return t
-    # Пробуем ssh -G
-    r_g = runner.local(["ssh", "-G", t], timeout=5)
-    if r_g.returncode == 0:
-        m = re.search(r"^hostname\s+(\S+)", r_g.stdout, re.M)
-        if m and re.match(r"^\d+\.\d+\.\d+\.\d+$", m.group(1)):
-            return m.group(1)
-    # Пробуем на самом узле взять primary IP (без VIP и link-local)
-    r_ip = runner.ssh(node, "hostname -I | awk '{print $1}'", timeout=8)
-    if r_ip.returncode == 0:
-        cand = r_ip.stdout.strip().split()
-        if cand and re.match(r"^\d+\.\d+\.\d+\.\d+$", cand[0]):
-            return cand[0]
+def resolve_ip_for_node(
+    runner: Runner, node: str, networks: list[IPv4Network], vip: str | None,
+) -> tuple[str | None, str]:
+    """Выбирает адрес из активных интерфейсов узла, проверенных через SSH."""
+    result = runner.ssh(node, "ip -j -4 addr show up", timeout=12)
+    if result.returncode:
+        return None, (result.stderr or result.stdout).strip() or f"SSH/ip завершился с кодом {result.returncode}"
     try:
-        return socket.gethostbyname(t)
-    except OSError:
-        return None
+        interfaces = json.loads(result.stdout)
+    except ValueError:
+        return None, "ip не вернул JSON со списком интерфейсов"
+
+    addresses = set()
+    vip_subnet_candidates = set()
+    for interface in interfaces:
+        for record in interface.get("addr_info", []):
+            if record.get("scope") != "global" or record.get("secondary"):
+                continue
+            try:
+                address = IPv4Address(record.get("local"))
+            except ValueError:
+                continue
+            if (str(address) != vip and not address.is_link_local
+                    and not address.is_loopback and not address.is_multicast):
+                addresses.add(address)
+                prefix = record.get("prefixlen")
+                if vip and isinstance(prefix, int) and 0 < prefix <= 32:
+                    connected_network = IPv4Network((address, prefix), strict=False)
+                    try:
+                        if IPv4Address(vip) in connected_network:
+                            vip_subnet_candidates.add(address)
+                    except ValueError:
+                        pass
+
+    candidates = {address for address in addresses if not networks or any(address in net for net in networks)}
+    if not networks and vip_subnet_candidates:
+        candidates = vip_subnet_candidates
+    target = runner.nodes_target.get(node, node)
+    if target in {str(address) for address in candidates}:
+        return target, ""
+    if len(candidates) == 1:
+        return str(next(iter(candidates))), ""
+    seen = ", ".join(map(str, sorted(candidates or addresses))) or "нет"
+    if not candidates:
+        return None, f"нет подходящего IPv4, адреса на ВМ: {seen}"
+    return None, f"несколько IPv4: {seen}. Укажите --node-cidr или IP через --hosts."
 
 
 def detect_vip(runner: Runner, explicit_vip: str | None) -> str | None:
@@ -392,13 +418,25 @@ def run_checks(args: argparse.Namespace) -> tuple[list[CheckResult], dict]:
         use_sudo=not args.no_sudo,
     )
 
-    node_ips: dict[str, str] = {}
-    for n in ALL_NODES:
-        ip = resolve_ip_for_node(runner, n)
-        if ip:
-            node_ips[n] = ip
-
     vip = detect_vip(runner, args.vip)
+    node_ips: dict[str, str] = {}
+    for node in ALL_NODES:
+        try:
+            ip, note = resolve_ip_for_node(runner, node, args.node_cidr, vip)
+        except subprocess.TimeoutExpired:
+            ip, note = None, "истекло время ожидания SSH"
+        if ip:
+            node_ips[node] = ip
+        else:
+            print(f"[IP] {node} (SSH: {targets[node]}): {note}", file=sys.stderr)
+
+    for node, ip in list(node_ips.items()):
+        matching = [name for name, address in node_ips.items() if address == ip]
+        if len(matching) > 1:
+            print(f"[IP] {ip} совпадает у {', '.join(matching)}. Проверьте inventory и SSH.", file=sys.stderr)
+            for name in matching:
+                del node_ips[name]
+
     results: list[CheckResult] = []
 
     def add_check(
@@ -1498,6 +1536,10 @@ def main() -> int:
         "--hosts",
         default=None,
         help="Явные адреса узлов: k8s-srv1=IP1,k8s-srv2=IP2,...",
+    )
+    parser.add_argument(
+        "--node-cidr", action="append", type=IPv4Network, default=[],
+        help="Внутренняя IPv4-подсеть узлов, например 100.100.100.0/24. Можно повторять.",
     )
     parser.add_argument(
         "--vip",
