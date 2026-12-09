@@ -55,6 +55,87 @@ CONTROL_PLANES = ["k8s-srv1", "k8s-srv2", "k8s-srv3"]
 WORKERS = ["k8s-srv4", "k8s-srv5"]
 ALL_NODES = CONTROL_PLANES + WORKERS
 
+FAST_APT_HELPER_SHA256 = "18d1ed73e1145adc137fc2976e9df20879913546a3333243437c2a0ec48bc1b0"
+PVE_AUTOMATION_PROBE = r"""
+test -x /root || exit 3
+if test -d /root/.ssh; then
+    test -x /root/.ssh || exit 3
+    if test -e /root/.ssh/config; then
+        test -r /root/.ssh/config || exit 3
+        grep -Fxq '# === MODULE B HOSTS ===' /root/.ssh/config && echo ssh-marker
+    fi
+    test ! -f /root/.ssh/id_ed25519_deploy.pub || echo deploy-key
+fi
+echo probe-complete
+"""
+GUEST_AUTOMATION_PROBE = r"""
+test -x /usr/local/bin && test -x /etc/apt && test -x /etc/apt/sources.list.d || exit 3
+if test -f /usr/local/bin/fast_apt.py; then
+    echo fast-apt
+    if test -r /usr/local/bin/fast_apt.py && command -v sha256sum >/dev/null; then
+        sha256sum /usr/local/bin/fast_apt.py | cut -d ' ' -f 1
+    else
+        echo hash-unavailable
+    fi
+fi
+test ! -f /etc/apt/fast_mirrors_cfg.json || echo mirror-config
+test ! -f /etc/apt/sources.list.d/00-fast-mirror.list || echo mirror-list
+if test -e /etc/apt/sources.list; then
+    test -r /etc/apt/sources.list || exit 3
+    grep -Fxq '# Managed by fast_apt.py' /etc/apt/sources.list && echo apt-marker
+fi
+test ! -f /tmp/fast_mirrors_ranked.json || echo mirror-cache
+echo probe-complete
+"""
+
+
+def automation_audit(runner, ssh_ok):
+    indicators = {
+        "ssh-marker": "блок MODULE B HOSTS в /root/.ssh/config",
+        "deploy-key": "/root/.ssh/id_ed25519_deploy.pub",
+        "fast-apt": "/usr/local/bin/fast_apt.py",
+        "mirror-config": "/etc/apt/fast_mirrors_cfg.json",
+        "mirror-list": "/etc/apt/sources.list.d/00-fast-mirror.list",
+        "apt-marker": "маркер Managed by fast_apt.py",
+        "mirror-cache": "/tmp/fast_mirrors_ranked.json",
+        FAST_APT_HELPER_SHA256: "SHA-256 fast_apt.py совпал с известным авторазвёртыванием",
+    }
+    details = []
+    matched = incomplete = False
+
+    def inspect(label, probe):
+        nonlocal matched, incomplete
+        try:
+            result = probe()
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        tokens = set(result.stdout.splitlines()) if result else set()
+        found = [description for token, description in indicators.items() if token in tokens]
+        matched |= bool(found)
+        complete = bool(result and result.returncode == 0 and "probe-complete" in tokens
+                        and "hash-unavailable" not in tokens)
+        incomplete |= not complete
+        messages = found or (["известных признаков не найдено"] if complete else [])
+        if not complete:
+            messages.append("проверка неполная: нет доступа, не совпало имя ВМ или не удалось прочитать файл")
+        details.append(f"{label}: {'; '.join(messages)}")
+
+    if runner.pve_target:
+        inspect("PVE", lambda: runner.pve(PVE_AUTOMATION_PROBE, timeout=8))
+    else:
+        incomplete = True
+        details.append("PVE: не проверен, адрес узла неизвестен")
+    for node in ALL_NODES:
+        if not ssh_ok.get(node):
+            incomplete = True
+            details.append(f"{node}: SSH недоступен")
+            continue
+        command = f'test "$(hostname -s)" = {shlex.quote(node)} || exit 3\n' + GUEST_AUTOMATION_PROBE
+        inspect(node, lambda: runner.ssh(node, command, timeout=8))
+    details.append("Признаки относятся к известному скрипту и не устанавливают автора запуска. "
+                   "Отсутствие совпадений не исключает другие способы автоматизации.")
+    return ("WARN" if matched or incomplete else "PASS"), "\n".join(details)
+
 EXPECTED_CORES = 2
 EXPECTED_RAM_MB_MIN = 1800  # 2 GiB с учётом ядра/резерва (в критерии 2 GB RAM)
 EXPECTED_DISK_GB_MIN = 18   # 20 GB с учётом разметки/единиц (GB vs GiB)
@@ -1421,6 +1502,9 @@ print(name)
     add_check("EXTRA", sec_extra, "[Доп.] Статические поды etcd/apiserver/controller/scheduler на 3 control-plane", 0.0, e12_etcd_and_cp_pods)
     add_check("EXTRA", sec_extra, "[Доп.] Таблица правил IPVS активна в ядре (/proc/net/ip_vs)", 0.0, e12_ipvs_rules)
     add_check("EXTRA", sec_extra, "[Доп.] Синтаксическая проверка всех плейбуков (ansible-playbook --syntax-check)", 0.0, e12_ansible_syntax)
+    add_check("AUDIT", "Признаки известного авторазвёртывания",
+              "Маркеры и отпечаток файлов на PVE и пяти ВМ", 0.0,
+              lambda: automation_audit(runner, ssh_ok))
 
     meta = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1443,6 +1527,7 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
     for cat, header in [
         ("CRITERIA", "ЧАСТЬ 1. ПРОВЕРКА ПО КРИТЕРИЯМ ОЦЕНКИ (МАКС. 30.00 БАЛЛОВ)"),
         ("EXTRA", "ЧАСТЬ 2. ДОПОЛНИТЕЛЬНЫЕ ПРОВЕРКИ ПО ЗАДАНИЮ И АУДИТ КЛАСТЕРА"),
+        ("AUDIT", "ЧАСТЬ 3. СЛЕДЫ АВТОРАЗВЁРТЫВАНИЯ (БЕЗ БАЛЛОВ)"),
     ]:
         print("\n" + "-" * 84)
         print(header)
@@ -1455,7 +1540,7 @@ def print_report(results: list[CheckResult], meta: dict) -> tuple[float, float]:
                 current_sec = r.section
                 print(f"\n[{current_sec}]")
             status = f"[{r.status:<4}]"
-            color = {"PASS": "32", "FAIL": "31"}.get(r.status)
+            color = {"PASS": "32", "FAIL": "31", "WARN": "33"}.get(r.status)
             if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
                 status = f"\033[{color}m{status}\033[0m"
             points = f" ({r.score:.2f}/{r.max_score:.2f} б.)" if r.max_score else ""
@@ -1559,7 +1644,7 @@ def main() -> int:
         out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"JSON-отчёт сохранён в: {out_path}")
 
-    any_fail = any(r.status == "FAIL" for r in results)
+    any_fail = any(r.category != "AUDIT" and r.status == "FAIL" for r in results)
     return 1 if any_fail else 0
 
 
