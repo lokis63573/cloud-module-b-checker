@@ -35,8 +35,10 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -88,6 +90,161 @@ test ! -f /tmp/fast_mirrors_ranked.json || echo mirror-cache
 echo probe-complete
 """
 
+GENERAL_RESIDUE_PROBE = r"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+
+scope = sys.argv[1]
+checker_digest = sys.argv[2]
+signature = sys.argv[3]
+roots = ["/root", "/home", "/opt", "/srv", "/tmp", "/var/tmp", "/usr/local/bin",
+         "/usr/local/sbin", "/etc/systemd/system", "/etc/cron.d", "/var/spool/cron",
+         "/etc/ansible", "/var/log"]
+if scope == "pve":
+    roots += ["/var/lib/vz/snippets", "/etc/pve/sdn"]
+ignore = {".git", ".ssh", ".gnupg", ".cache", ".local", ".config", ".ansible", "venv",
+          ".venv", "node_modules", "__pycache__", ".terraform", "site-packages", "collections",
+          "journal", "containers", "pods"}
+script_suffixes = {".sh", ".bash", ".zsh", ".fish", ".py", ".pl", ".rb", ".ps1", ".bat", ".cmd", ".awk"}
+priority_name = re.compile(r"deploy|provision|bootstrap|setup|install|prepare|module[-_ ]?[бbv]|modul|kube|cluster|auto|ansible|terraform|pve", re.I)
+actions = {
+    "ВМ PVE": re.compile(rb"\b(?:qm\s+(?:create|clone|importdisk|set|start)|pvesh\s+create)\b"),
+    "Ansible": re.compile(rb"\bansible-playbook\b"),
+    "kubeadm init/join": re.compile(rb"\bkubeadm\s+(?:init|join)\b"),
+    "Terraform apply": re.compile(rb"\bterraform\s+apply\b"),
+    "настройка ОС": re.compile(rb"\b(?:apt-get\s+install|sysctl\s+-p|swapoff\s+-a|systemctl\s+(?:enable|restart))\b"),
+    "применение манифестов": re.compile(rb"\bkubectl\s+apply\b"),
+}
+log_signs = re.compile(rb"PLAY RECAP|changed=\d+.*failed=\d+|Terraform will perform|Apply complete!")
+history_names = {".bash_history", ".zsh_history", ".sh_history", "fish_history"}
+findings, issues = [], []
+visited, truncated = 0, False
+deadline = time.monotonic() + 12
+limit = 24
+
+
+def note(path, reason, rank, metadata):
+    findings.append((rank, path, reason, int(metadata.st_mtime)))
+
+
+def sample(path, metadata, tail=False):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            actual = os.fstat(stream.fileno())
+            if not stat.S_ISREG(actual.st_mode) or (actual.st_dev, actual.st_ino) != (metadata.st_dev, metadata.st_ino):
+                return b""
+            if tail and actual.st_size > 65536:
+                stream.seek(-65536, os.SEEK_END)
+            return stream.read(65536)
+    except OSError:
+        if len(issues) < 12:
+            issues.append(path)
+        return b""
+
+
+def classify(path, metadata):
+    name = os.path.basename(path)
+    lower = name.lower()
+    suffix = Path(lower).suffix
+    if name in history_names:
+        data = sample(path, metadata, tail=True)
+        count = sum(bool(priority_name.search(line.decode(errors="replace"))) and
+                    any(pattern.search(line) for pattern in actions.values()) for line in data.splitlines())
+        if count:
+            note(path, f"команды развёртывания в истории: {count} (из последних 64 КиБ)", 2, metadata)
+        return
+    if lower.endswith((".tfstate", ".tfstate.backup", ".tfplan", ".retry")):
+        note(path, "состояние/план Terraform или файл повторного запуска Ansible", 3, metadata)
+        return
+    if lower.endswith((".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".7z", ".bak", ".save", ".orig", ".old", ".tmp", "~")):
+        if priority_name.search(lower):
+            note(path, "архив или резервная копия с именем, похожим на развёртывание", 2, metadata)
+        return
+    if suffix in (".log", ".out") or lower == "nohup.out":
+        if path.startswith("/var/log/") and not priority_name.search(lower):
+            return
+        data = sample(path, metadata, tail=True)
+        if log_signs.search(data):
+            note(path, "в логе есть результаты Ansible или Terraform", 3, metadata)
+        elif lower == "nohup.out" or priority_name.search(lower):
+            note(path, "кандидат в журнал запуска (по имени)", 1, metadata)
+        return
+    if suffix in (".tf", ".tfvars"):
+        note(path, "конфигурация Terraform", 2, metadata)
+        return
+    if suffix in (".yml", ".yaml") and priority_name.search(lower):
+        note(path, "YAML с именем, связанным с развёртыванием. Может быть частью задания", 1, metadata)
+        return
+    if suffix in script_suffixes or (not suffix and bool(metadata.st_mode & 0o111)):
+        data = sample(path, metadata)
+        if not data or b"\x00" in data:
+            return
+        digest = hashlib.sha256(data).hexdigest() if metadata.st_size <= len(data) else ""
+        if digest == checker_digest or (b"def print_report(" in data and b"EXPECTED_K8S_MINOR" in data):
+            return
+        if digest == signature:
+            note(path, "SHA-256 совпал с известным помощником авторазвёртывания", 5, metadata)
+            return
+        signals = [key for key, pattern in actions.items() if pattern.search(data)]
+        if signals:
+            note(path, "скрипт содержит команды: " + ", ".join(signals), 4 if len(signals) > 1 else 3, metadata)
+        else:
+            note(path, "файл скрипта. Связь с развёртыванием и запуск не подтверждены", 1 if priority_name.search(lower) else 0, metadata)
+        return
+    if suffix in (".service", ".timer") or path.startswith(("/etc/cron.d/", "/var/spool/cron/")):
+        data = sample(path, metadata)
+        if any(pattern.search(data) for pattern in actions.values()) or priority_name.search(lower):
+            note(path, "служба, таймер или cron с признаками запуска автоматизации", 3, metadata)
+
+
+def mark_error(error):
+    if len(issues) < 12:
+        issues.append(error.filename or "неизвестный путь")
+
+
+for root in roots:
+    if not os.path.lexists(root):
+        continue
+    if os.path.islink(root):
+        continue
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=mark_error):
+        if visited >= 18000 or time.monotonic() >= deadline:
+            truncated = True
+            break
+        depth = folder[len(root):].count(os.sep)
+        if dirs and depth >= 5:
+            truncated = True
+        dirs[:] = sorted(d for d in dirs if depth < 5 and d not in ignore)
+        for file in sorted(files):
+            visited += 1
+            if visited >= 18000 or time.monotonic() >= deadline:
+                truncated = True
+                break
+            path = os.path.join(folder, file)
+            if re.search(
+                r"(?i)(?:^|[._-])(token|secret|credentials?|password)(?:[._-]|$)|\.(?:pem|key|p12)$", file
+            ):
+                continue
+            try:
+                metadata = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(metadata.st_mode):
+                classify(path, metadata)
+    if visited >= 18000 or time.monotonic() >= deadline:
+        break
+
+ordered = sorted(set(findings), key=lambda row: (-row[0], -row[3], row[1]))
+print(json.dumps({"files": ordered[:limit], "total": len(ordered), "not_read": issues,
+                  "truncated": truncated, "scanned": visited}, ensure_ascii=True))
+"""
 
 def automation_audit(runner, ssh_ok):
     indicators = {
@@ -135,6 +292,62 @@ def automation_audit(runner, ssh_ok):
     details.append("Признаки относятся к известному скрипту и не устанавливают автора запуска. "
                    "Отсутствие совпадений не исключает другие способы автоматизации.")
     return ("WARN" if matched or incomplete else "PASS"), "\n".join(details)
+
+
+def residue_audit(runner, ssh_ok):
+    try:
+        checker_digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except (NameError, OSError):
+        checker_digest = "-"
+
+    def command(scope):
+        return shlex.join(["python3", "-I", "-B", "-c", GENERAL_RESIDUE_PROBE,
+                           scope, checker_digest, FAST_APT_HELPER_SHA256])
+
+    def scan(node):
+        try:
+            if node == "PVE":
+                if not runner.pve_target:
+                    return None, "узел PVE не указан"
+                result = runner.pve(command("pve"), timeout=24)
+            else:
+                if not ssh_ok.get(node):
+                    return None, "SSH недоступен"
+                identity = f'test "$(hostname -s)" = {shlex.quote(node)} || exit 3'
+                result = runner.ssh(node, identity + "\n" + command("guest"), sudo=True, timeout=24)
+            if result.returncode:
+                return None, f"не удалось проверить (код {result.returncode})"
+            return json.loads(result.stdout), ""
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None, "не удалось прочитать результат или истекло время ожидания"
+
+    nodes = ["PVE", *ALL_NODES]
+    details = []
+    review = False
+    with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+        reports = list(executor.map(scan, nodes))
+    for node, (report, error) in zip(nodes, reports):
+        if report is None:
+            details.append(f"{node}: {error}")
+            review = True
+            continue
+        files = report["files"]
+        noteworthy = any(rank >= 2 for rank, _, _, _ in files)
+        restricted = report["truncated"] or bool(report["not_read"])
+        review |= noteworthy or restricted
+        details.append(f"{node}: просмотрено файлов {report['scanned']}, "
+                       f"кандидатов {report['total']}, показано {len(files)}")
+        for rank, path, reason, modified in files:
+            timestamp = datetime.datetime.fromtimestamp(modified, datetime.timezone.utc).isoformat(timespec="seconds")
+            path_display = json.dumps(path, ensure_ascii=False)
+            details.append(f"  {path_display} — {reason} · mtime {timestamp}")
+        if restricted:
+            details.append("  Обход ограничен глубиной, временем, числом файлов или правами доступа.")
+            for path in report["not_read"]:
+                details.append("  Недоступно: " + json.dumps(path, ensure_ascii=False))
+    details.append("Наличие файла или команды в истории — повод для сверки. "
+                   "Обычные плейбуки задания и изменение времени файла сами по себе не подтверждают запуск.")
+    return ("WARN" if review else "PASS"), "\n".join(details)
 
 EXPECTED_CORES = 2
 EXPECTED_RAM_MB_MIN = 1800  # 2 GiB с учётом ядра/резерва (в критерии 2 GB RAM)
@@ -1505,6 +1718,9 @@ print(name)
     add_check("AUDIT", "Признаки известного авторазвёртывания",
               "Маркеры и отпечаток файлов на PVE и пяти ВМ", 0.0,
               lambda: automation_audit(runner, ssh_ok))
+    add_check("AUDIT", "Общий поиск остатков автоматизации",
+              "Скрипты, архивы, логи, история команд, Terraform и Ansible", 0.0,
+              lambda: residue_audit(runner, ssh_ok))
 
     meta = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
